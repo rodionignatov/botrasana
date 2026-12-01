@@ -4,7 +4,13 @@ import logging
 import os
 
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    KeyboardButton
+)
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
@@ -85,6 +91,58 @@ user_broadcasts = {}
 user_tasks = {}
 
 bot_instance = None
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [[KeyboardButton("🏠 Главное меню")]],
+    resize_keyboard=True,
+    is_persistent=True,
+    one_time_keyboard=False
+)
+
+
+def get_main_inline_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton('🔑 Подключить через QR', callback_data='qr_login')],
+        [InlineKeyboardButton('📋 Подключить через String Session', callback_data='string_login')],
+        [InlineKeyboardButton('▶️ Запустить рассылку', callback_data='start_broadcast')],
+        [InlineKeyboardButton('⏹ Остановить рассылку', callback_data='stop_broadcast')],
+        [InlineKeyboardButton('📝 Изменить сообщение', callback_data='edit_message')],
+        [InlineKeyboardButton('📊 Статистика', callback_data='stats')],
+    ])
+
+
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = False):
+    """Показывает основное меню (новым сообщением или редактируя текущее)"""
+    user_id = update.effective_user.id
+    status = '🟢 РАБОТАЕТ' if user_broadcasts.get(user_id, False) else '🔴 ОСТАНОВЛЕН'
+    groups = await get_user_groups(user_id)
+    messages = load_user_json(user_id, 'messages.json', {})
+    current_message = messages.get('message', '')
+
+    text = (
+        '🤖 <b>Бот для рассылок</b>\n\n'
+        f'Статус: {status}\n'
+        f'Групп: {len(groups)}\n\n'
+        '📨 <b>Текущее сообщение:</b>\n'
+        f'{current_message[:200]}{"..." if len(current_message) > 200 else ""}\n\n'
+        '📌 <b>Как подключить аккаунт:</b>\n'
+        '• <b>QR-код</b> — быстро, но нужен уже открытый Telegram\n'
+        '• <b>String Session</b> — если у вас уже есть готовая строка'
+    )
+
+    if edit and update.callback_query:
+        await update.callback_query.edit_message_text(
+            text,
+            reply_markup=get_main_inline_keyboard(),
+            parse_mode='HTML'
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=text,
+            reply_markup=get_main_inline_keyboard(),
+            parse_mode='HTML'
+        )
 
 
 # ════════════════════════════════════════
@@ -474,34 +532,14 @@ async def handle_2fa_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ════════════════════════════════════════
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    keyboard = [
-        [InlineKeyboardButton('🔑 Подключить через QR', callback_data='qr_login')],
-        [InlineKeyboardButton('📋 Подключить через String Session', callback_data='string_login')],
-        [InlineKeyboardButton('▶️ Запустить рассылку', callback_data='start_broadcast')],
-        [InlineKeyboardButton('⏹ Остановить рассылку', callback_data='stop_broadcast')],
-        [InlineKeyboardButton('📝 Изменить сообщение', callback_data='edit_message')],
-        [InlineKeyboardButton('📊 Статистика', callback_data='stats')],
-    ]
-
-    status = '🟢 РАБОТАЕТ' if user_broadcasts.get(user_id, False) else '🔴 ОСТАНОВЛЕН'
-    groups = await get_user_groups(user_id)
-    messages = load_user_json(user_id, 'messages.json', {})
-    current_message = messages.get('message', '')
-
+    # Показываем нижнюю клавиатуру с кнопкой меню
     await update.message.reply_text(
-        '🤖 <b>Бот для рассылок</b>\n\n'
-        f'Статус: {status}\n'
-        f'Групп: {len(groups)}\n\n'
-        '📨 <b>Текущее сообщение:</b>\n'
-        f'{current_message[:200]}{"..." if len(current_message) > 200 else ""}\n\n'
-        '📌 <b>Как подключить аккаунт:</b>\n'
-        '• <b>QR-код</b> — быстро, но нужен уже открытый Telegram\n'
-        '• <b>String Session</b> — если у вас уже есть готовая строка',
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode='HTML'
+        '👋 Добро пожаловать!\n\nИспользуйте кнопку <b>«🏠 Главное меню»</b> внизу, чтобы открыть меню.',
+        parse_mode='HTML',
+        reply_markup=MAIN_KEYBOARD
     )
+    # И сразу показываем основное меню
+    await show_main_menu(update, context, edit=False)
 
 
 async def set_session(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -640,6 +678,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_id = update.effective_user.id
+    text = update.message.text.strip() if update.message.text else ''
+
+    # Кнопка «🏠 Главное меню»
+    if text == "🏠 Главное меню":
+        await show_main_menu(update, context, edit=False)
+        return
 
     # 2FA после QR
     if login_states.get(user_id) == 'password_2fa':
