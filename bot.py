@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 
 from dotenv import load_dotenv
 from telegram import (
@@ -14,7 +15,7 @@ from telegram import (
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
-from telethon.errors import AuthKeyDuplicatedError
+from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.errors.common import InvalidBufferError
 
 load_dotenv()
@@ -25,7 +26,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Скрываем шум от telethon/asyncio при остановке
 logging.getLogger('telethon').setLevel(logging.WARNING)
 logging.getLogger('asyncio').setLevel(logging.WARNING)
 
@@ -38,6 +38,14 @@ if not BOT_TOKEN or not API_ID or not API_HASH:
     raise SystemExit(1)
 
 DATA_DIR = 'user_data'
+
+# ════════════════════════════════════════
+# ⚙️ НАСТРОЙКИ РАССЫЛКИ
+# ════════════════════════════════════════
+
+BROADCAST_INTERVAL = 15 * 60   # 15 минут — от СТАРТА цикла до следующего старта
+DELAY_BETWEEN_GROUPS = 3       # секунд между группами (было 5 — уменьшили)
+MAX_FLOOD_WAIT = 60 * 60       # если Telegram просит ждать больше часа — пропускаем группу
 
 
 # ════════════════════════════════════════
@@ -112,7 +120,6 @@ def get_main_inline_keyboard():
 
 
 async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = False):
-    """Показывает основное меню (новым сообщением или редактируя текущее)"""
     user_id = update.effective_user.id
     status = '🟢 РАБОТАЕТ' if user_broadcasts.get(user_id, False) else '🔴 ОСТАНОВЛЕН'
     groups = await get_user_groups(user_id)
@@ -122,7 +129,8 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edi
     text = (
         '🤖 <b>Бот для рассылок</b>\n\n'
         f'Статус: {status}\n'
-        f'Групп: {len(groups)}\n\n'
+        f'Групп: {len(groups)}\n'
+        f'Интервал: каждые {BROADCAST_INTERVAL // 60} минут\n\n'
         '📨 <b>Текущее сообщение:</b>\n'
         f'{current_message[:200]}{"..." if len(current_message) > 200 else ""}\n\n'
         '📌 <b>Как подключить аккаунт:</b>\n'
@@ -182,6 +190,7 @@ async def get_user_groups(user_id):
 
 
 async def send_user_to_all(user_id, text):
+    """Рассылка во все группы. Возвращает (sent, failed). Прерывается при user_broadcasts=False."""
     session = get_user_session(user_id)
     if not session:
         return 0, 0
@@ -198,17 +207,67 @@ async def send_user_to_all(user_id, text):
         if not await client.is_user_authorized():
             return 0, len(groups)
 
-        for group in groups:
+        for idx, group in enumerate(groups, 1):
+            # 🔴 Проверка остановки — кнопка «Стоп» работает сразу
+            if not user_broadcasts.get(user_id, False):
+                logger.info(f'Пользователь {user_id}: рассылка прервана на {idx}/{len(groups)}')
+                break
+
             try:
                 await client.send_message(group['id'], text)
                 sent += 1
+                logger.info(f'Пользователь {user_id}: [{idx}/{len(groups)}] ✅ {group["title"]}')
+
+            except FloodWaitError as e:
+                # Telegram сказал, сколько ждать — ждём ровно столько
+                wait = e.seconds
+                logger.warning(f'Пользователь {user_id}: FloodWait {wait} сек на группе {group["title"]}')
+
+                if wait > MAX_FLOOD_WAIT:
+                    # Слишком долго — пропускаем группу, чтобы не застрять на час
+                    logger.warning(f'FloodWait {wait} сек слишком большой — пропускаю группу')
+                    failed += 1
+                    continue
+
+                # Ждём, соблюдая флаг остановки
+                waited = 0
+                while waited < wait and user_broadcasts.get(user_id, False):
+                    step = min(5, wait - waited)
+                    await asyncio.sleep(step)
+                    waited += step
+
+                if not user_broadcasts.get(user_id, False):
+                    break
+
+                # Пробуем ещё раз после ожидания
+                try:
+                    await client.send_message(group['id'], text)
+                    sent += 1
+                    logger.info(f'Пользователь {user_id}: [{idx}/{len(groups)}] ✅ (после FloodWait) {group["title"]}')
+                except Exception as e2:
+                    failed += 1
+                    logger.warning(f'Пользователь {user_id}: повторная ошибка в {group["title"]}: {e2}')
+
+            except AuthKeyDuplicatedError:
+                logger.error(f'🔒 Сессия {user_id} скомпрометирована')
+                raise
+
+            except InvalidBufferError:
+                logger.warning(f'⏳ Telegram ограничил запросы для {user_id} — пауза 60 сек')
+                await asyncio.sleep(60)
+
             except Exception as e:
                 failed += 1
-                logger.warning(f"Пользователь {user_id}: ошибка отправки в {group['title']}: {e}")
-            await asyncio.sleep(5)
+                logger.warning(f'Пользователь {user_id}: ошибка отправки в {group["title"]}: {e}')
+
+            # Пауза между группами, тоже с учётом остановки
+            if idx < len(groups):
+                waited = 0
+                while waited < DELAY_BETWEEN_GROUPS and user_broadcasts.get(user_id, False):
+                    await asyncio.sleep(1)
+                    waited += 1
 
     except AuthKeyDuplicatedError:
-        logger.error(f'🔒 Сессия {user_id} скомпрометирована')
         raise
     except InvalidBufferError:
         logger.warning(f'⏳ Telegram ограничил запросы для {user_id}')
@@ -223,18 +282,23 @@ async def send_user_to_all(user_id, text):
 
 
 async def user_broadcast_loop(user_id):
+    """
+    Цикл рассылки. Интервал считается от СТАРТА цикла,
+    а не от его конца — поэтому рассылка идёт строго каждые BROADCAST_INTERVAL секунд
+    (если сама рассылка не заняла больше времени).
+    """
     while user_broadcasts.get(user_id, False):
+        cycle_start = time.monotonic()
+
         try:
             messages = load_user_json(user_id, 'messages.json', {})
             text = messages.get('message', '')
 
             if text:
                 sent, failed = await send_user_to_all(user_id, text)
-                logger.info(f'Пользователь {user_id}: отправлено {sent}, ошибок {failed}')
+                logger.info(f'Пользователь {user_id}: цикл завершён — отправлено {sent}, ошибок {failed}')
             else:
                 logger.warning(f'Пользователь {user_id}: нет сообщения для рассылки')
-
-            await asyncio.sleep(900)
 
         except asyncio.CancelledError:
             break
@@ -250,7 +314,7 @@ async def user_broadcast_loop(user_id):
                     text=(
                         '🔒 <b>Ваша сессия скомпрометирована!</b>\n\n'
                         'Кто-то использует её с другого IP.\n'
-                        'Подключите аккаунт заново.',
+                        'Подключите аккаунт заново.'
                     ),
                     parse_mode='HTML'
                 )
@@ -258,13 +322,26 @@ async def user_broadcast_loop(user_id):
                 pass
             break
 
-        except InvalidBufferError:
-            logger.warning('⏳ Telegram ограничил запросы (429). Жду 5 минут...')
-            await asyncio.sleep(300)
-
         except Exception as e:
             logger.error(f'Ошибка для пользователя {user_id}: {e}')
-            await asyncio.sleep(60)
+
+        if not user_broadcasts.get(user_id, False):
+            break
+
+        # 🔑 КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: ждём остаток интервала от СТАРТА цикла
+        elapsed = time.monotonic() - cycle_start
+        wait = max(0, BROADCAST_INTERVAL - elapsed)
+        logger.info(
+            f'Пользователь {user_id}: цикл занял {elapsed:.0f} сек, '
+            f'следующий старт через {wait:.0f} сек'
+        )
+
+        # Ждём с проверкой флага остановки каждые 5 сек
+        waited = 0
+        while waited < wait and user_broadcasts.get(user_id, False):
+            step = min(5, wait - waited)
+            await asyncio.sleep(step)
+            waited += step
 
 
 # ════════════════════════════════════════
@@ -349,7 +426,6 @@ async def qr_login_task(user_id, bot):
                 parse_mode='HTML'
             )
 
-        # Ждём сканирования
         while True:
             try:
                 await qr.wait(timeout=120)
@@ -431,14 +507,12 @@ async def start_qr_login(user_id, bot):
 # ════════════════════════════════════════
 
 async def handle_string_session(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Принимает String Session от пользователя и проверяет его"""
     user_id = update.effective_user.id
 
     if login_states.get(user_id) != 'string_session':
         return False
 
     text = update.message.text.strip()
-    # Убираем кавычки и пробелы
     text = text.replace('"', '').replace("'", "").replace('\n', '').replace(' ', '')
 
     if len(text) < 50:
@@ -532,13 +606,11 @@ async def handle_2fa_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ════════════════════════════════════════
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Показываем нижнюю клавиатуру с кнопкой меню
     await update.message.reply_text(
         '👋 Добро пожаловать!\n\nИспользуйте кнопку <b>«🏠 Главное меню»</b> внизу, чтобы открыть меню.',
         parse_mode='HTML',
         reply_markup=MAIN_KEYBOARD
     )
-    # И сразу показываем основное меню
     await show_main_menu(update, context, edit=False)
 
 
@@ -638,7 +710,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         settings['is_running'] = True
         save_user_json(user_id, 'settings.json', settings)
         user_tasks[user_id] = asyncio.create_task(user_broadcast_loop(user_id))
-        await query.edit_message_text('✅ Рассылка ЗАПУЩЕНА!')
+        await query.edit_message_text(
+            f'✅ Рассылка ЗАПУЩЕНА!\n\n'
+            f'⏱ Интервал: каждые {BROADCAST_INTERVAL // 60} минут '
+            f'(от старта цикла до следующего старта).'
+        )
         return
 
     if query.data == 'stop_broadcast':
@@ -660,6 +736,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f'📊 <b>Статистика</b>\n\n'
             f'📁 Групп: {len(groups)}\n'
             f'📨 Сообщение: {len(messages.get("message", ""))} символов\n'
+            f'⏱ Интервал: каждые {BROADCAST_INTERVAL // 60} минут\n'
             f'🔄 Статус: {"🟢 Работает" if user_broadcasts.get(user_id, False) else "🔴 Остановлен"}',
             parse_mode='HTML'
         )
@@ -669,7 +746,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['editing'] = 'message'
         await query.edit_message_text(
             '📝 Напишите НОВОЕ сообщение для рассылки.\n\n'
-            'Оно будет отправляться во все ваши группы каждые 15 минут.'
+            f'Оно будет отправляться во все ваши группы каждые {BROADCAST_INTERVAL // 60} минут.'
         )
 
 
@@ -680,28 +757,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text.strip() if update.message.text else ''
 
-    # Кнопка «🏠 Главное меню»
     if text == "🏠 Главное меню":
         await show_main_menu(update, context, edit=False)
         return
 
-    # 2FA после QR
     if login_states.get(user_id) == 'password_2fa':
         if await handle_2fa_message(update, context):
             return
 
-    # String Session
     if login_states.get(user_id) == 'string_session':
         if await handle_string_session(update, context):
             return
 
-    # Редактирование сообщения
     if 'editing' in context.user_data:
         key = context.user_data['editing']
         messages = load_user_json(user_id, 'messages.json', {})
         messages[key] = update.message.text
         save_user_json(user_id, 'messages.json', messages)
-        await update.message.reply_text('✅ Сообщение сохранено! Оно будет рассылаться каждые 15 минут.')
+        await update.message.reply_text(
+            f'✅ Сообщение сохранено! Оно будет рассылаться каждые {BROADCAST_INTERVAL // 60} минут.'
+        )
         del context.user_data['editing']
 
 
@@ -721,8 +796,8 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info('🚀 Бот запущен!')
-    logger.info('📱 Подключение: QR-код или String Session')
-    logger.info('📨 Одно сообщение для рассылки, интервал 15 минут')
+    logger.info(f'📨 Интервал рассылки: {BROADCAST_INTERVAL // 60} минут (от старта цикла)')
+    logger.info(f'⏱ Задержка между группами: {DELAY_BETWEEN_GROUPS} сек')
 
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
